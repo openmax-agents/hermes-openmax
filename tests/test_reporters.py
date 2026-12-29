@@ -323,14 +323,14 @@ async def test_reconnect_refreshes_owner_before_message_sync(tmp_path):
         calls.append(("owner", notify))
         return False
 
-    async def report_policy():
+    async def sync_policy():
         calls.append(("policy", None))
 
     async def sync_messages():
         calls.append(("messages", None))
 
     bridge._sync_owner_from_core = sync_owner
-    bridge._report_policy = report_policy
+    bridge._sync_policy_from_core = sync_policy
     bridge._sync_missed = sync_messages
 
     await bridge._on_reconnected()
@@ -339,7 +339,7 @@ async def test_reconnect_refreshes_owner_before_message_sync(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_periodic_control_sync_heals_owner_and_reports_policy(
+async def test_periodic_control_sync_heals_owner_and_refreshes_policy(
     tmp_path, monkeypatch
 ):
     async def on_message(_message):
@@ -361,12 +361,12 @@ async def test_periodic_control_sync_heals_owner_and_reports_policy(
         bridge._running = False
         return True
 
-    async def report_policy():
+    async def sync_policy():
         calls.append(("policy", None))
 
     monkeypatch.setattr("cws_agent_sdk.bridge.asyncio.sleep", no_delay)
     bridge._sync_owner_from_core = sync_owner
-    bridge._report_policy = report_policy
+    bridge._sync_policy_from_core = sync_policy
     bridge._running = True
 
     await bridge._control_sync_loop()

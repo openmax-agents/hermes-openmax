@@ -4,7 +4,16 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Mapping, Optional
+
+
+def cf_access_headers(env: Optional[Mapping[str, str]] = None) -> dict[str, str]:
+    env = os.environ if env is None else env
+    client_id = env.get("COCO_CF_ACCESS_CLIENT_ID", "").strip()
+    secret = env.get("COCO_CF_ACCESS_CLIENT_SECRET", "").strip()
+    if not client_id or not secret:
+        return {}
+    return {"CF-Access-Client-Id": client_id, "CF-Access-Client-Secret": secret}
 
 
 @dataclass
@@ -27,11 +36,11 @@ class CwsConfig:
     request_timeout_s: float = 30.0
     ws_ping_interval_s: float = 20.0  # client keepalive ping (feeds server watchdog)
     ws_reconnect_max_s: float = 30.0  # exponential backoff cap
-    extra_headers: dict = field(default_factory=dict)
+    extra_headers: dict = field(default_factory=cf_access_headers, repr=False)
 
     @classmethod
     def from_env(cls, env: Optional[dict] = None) -> "CwsConfig":
-        e = env or os.environ
+        e = os.environ if env is None else env
         return cls(
             bff_url=e.get("CWS_BFF_URL", "").rstrip("/"),
             ws_url=e.get("CWS_WS_URL", "").rstrip("/"),
@@ -40,6 +49,7 @@ class CwsConfig:
             identity_id=e.get("CWS_IDENTITY_ID", ""),
             member_id=e.get("CWS_MEMBER_ID", ""),
             device_id=e.get("CWS_DEVICE_ID", "hermes-openmax"),
+            extra_headers=cf_access_headers(e),
         )
 
     def validate(self) -> list[str]:

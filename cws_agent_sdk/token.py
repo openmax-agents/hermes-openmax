@@ -16,7 +16,7 @@ from typing import Any, Optional
 
 import httpx
 
-from .config import CwsConfig
+from .config import CwsConfig, cf_access_headers
 from .errors import CwsApiError, CwsAuthError
 from .providers import FileStorage, Logger, StdLogger
 
@@ -110,7 +110,7 @@ class TokenManager:
         token = await self.get_access_token()
         resp = await self._http.post(
             f"{self._cfg.bff_url}/auth/ws-ticket",
-            headers={"Authorization": f"Bearer {token}"},
+            headers={"Authorization": f"Bearer {token}", **self._cfg.extra_headers},
         )
         data = _unwrap_d8(resp)
         return data["ticket"]
@@ -132,7 +132,7 @@ class TokenManager:
             body["org_id"] = self._cfg.org_id
         resp = await self._http.post(
             f"{self._cfg.bff_url}/auth/agent/token",
-            headers={"Authorization": f"Bearer {self._cfg.api_key}"},
+            headers={"Authorization": f"Bearer {self._cfg.api_key}", **self._cfg.extra_headers},
             json=body,
         )
         self._store(_unwrap_d8(resp))
@@ -142,7 +142,9 @@ class TokenManager:
         body: dict = {"refresh_token": self._refresh_token}
         if self._cfg.org_id:
             body["org_id"] = self._cfg.org_id
-        resp = await self._http.post(f"{self._cfg.bff_url}/auth/refresh", json=body)
+        resp = await self._http.post(
+            f"{self._cfg.bff_url}/auth/refresh", json=body, headers=self._cfg.extra_headers
+        )
         self._store(_unwrap_d8(resp))
 
     def _store(self, data: dict) -> None:
@@ -170,7 +172,9 @@ async def register_agent(bff_url: str, *, timeout_s: float = 30.0) -> dict:
     The api_key is only ever returned once — persist it immediately.
     """
     async with httpx.AsyncClient(timeout=timeout_s) as http:
-        resp = await http.post(f"{bff_url.rstrip('/')}/auth/register/agent", json={})
+        resp = await http.post(
+            f"{bff_url.rstrip('/')}/auth/register/agent", json={}, headers=cf_access_headers()
+        )
         return _unwrap_d8(resp)
 
 
@@ -186,7 +190,7 @@ async def accept_invitation(
     async with httpx.AsyncClient(timeout=timeout_s) as http:
         resp = await http.post(
             f"{bff_url.rstrip('/')}/api/v1/invitations/{invitation_id}/accept",
-            headers={"Authorization": f"Bearer {access_token}"},
+            headers={"Authorization": f"Bearer {access_token}", **cf_access_headers()},
             json={"token": invite_token},
         )
         return _unwrap_d8(resp)

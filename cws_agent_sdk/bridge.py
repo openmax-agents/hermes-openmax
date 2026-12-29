@@ -20,6 +20,8 @@ import time
 from collections import OrderedDict, deque
 from typing import Awaitable, Callable, Optional
 
+import httpx
+
 from .access_policy import AccessPolicyConfig, _is_mentioned, decide_inbound
 from .codec import FRAME_MESSAGE, FRAME_SYNC, FRAME_SYSTEM, Frame, encode_typing
 from .config import CwsConfig
@@ -139,6 +141,7 @@ class CwsBridge:
             logger=self._log,
         )
         self._policy = policy or AccessPolicyConfig()
+        self._policy_revision = 0  # reject snapshots overtaken by an in-flight update
         self._group_mode_overrides: dict[str, str] = {}  # conv_id -> raw mode
         self.owner_member_id: str = ""
         self._load_policy_state()
@@ -228,7 +231,7 @@ class CwsBridge:
                     self._cfg.org_id = str(me.get("org_id") or "")
             self._policy.self_display_name = str(me.get("display_name") or "")
             await self._sync_owner_from_core()
-            await self._report_policy()
+            await self._sync_policy_from_core(bootstrap=True)
         except CwsApiError as exc:
             self._log.warn("identity/owner resolve failed (non-fatal):", exc)
 
@@ -270,6 +273,51 @@ class CwsBridge:
         if notify and change:
             await self._notify_config_event("agent.config.owner_changed", change)
         return change is not None
+
+    async def _sync_policy_from_core(self, *, bootstrap: bool = False) -> None:
+        if not self._cfg.member_id:
+            return
+        revision = self._policy_revision
+        try:
+            snapshot = await self._http.get(
+                f"/api/v1/agents/{self._cfg.member_id}/policy"
+            )
+        except (CwsApiError, OSError, ValueError, httpx.HTTPError):
+            self._log.warn("agent policy sync failed; retaining local policy")
+            return
+        if revision != self._policy_revision:
+            return
+        if not isinstance(snapshot, dict):
+            self._log.warn("agent policy snapshot is invalid")
+            return
+        dm_policy = snapshot.get("dm_policy")
+        group_scope = snapshot.get("group_scope")
+        if dm_policy not in _VALID_DM_POLICIES or group_scope not in _VALID_GROUP_POLICIES:
+            self._log.warn("agent policy snapshot is invalid")
+            return
+        if bootstrap and snapshot.get("updated_at") == 0 and not snapshot.get("groups"):
+            await self._report_policy()
+            return
+
+        group_ids = set(snapshot.get("group_allowlist") or [])
+        groups = {
+            group["conversation_id"]: {
+                "mode": group["mode"],
+                "allow_from": list(group.get("allow_from") or []),
+            }
+            for group in snapshot.get("groups") or []
+            if group_scope != "allowlist" or group["conversation_id"] in group_ids
+        }
+        for conversation_id in group_ids:
+            groups.setdefault(conversation_id, {"mode": "mention", "allow_from": ["*"]})
+        self._policy.dm_policy = dm_policy
+        self._policy.dm_allowlist = list(snapshot.get("dm_allowlist") or [])
+        self._policy.group_policy = group_scope
+        self._policy.group_configs = groups
+        self._group_mode_overrides = {
+            conversation_id: group["mode"] for conversation_id, group in groups.items()
+        }
+        self._save_policy_state()
 
     async def _report_policy(self) -> None:
         if not self._cfg.member_id:
@@ -323,12 +371,12 @@ class CwsBridge:
             if not self._running:
                 return
             await self._sync_owner_from_core(notify=True)
-            await self._report_policy()
+            await self._sync_policy_from_core()
 
     async def _on_reconnected(self) -> None:
         # Refresh control-plane state before replaying missed user messages.
         await self._sync_owner_from_core(notify=True)
-        await self._report_policy()
+        await self._sync_policy_from_core()
         await self._sync_missed()
 
     async def _notify_config_event(self, event: str, data: dict) -> None:
@@ -1446,6 +1494,7 @@ class CwsBridge:
         return future.result(timeout=10)
 
     def _save_policy_state(self) -> None:
+        self._policy_revision += 1
         self._storage.write_json(
             _POLICY_KEY,
             {
