@@ -243,3 +243,37 @@ async def test_reconnect_reads_server_policy_without_reporting_stale_settings(
     bridge._http.get.assert_awaited_once_with("/api/v1/agents/agent/policy")
     bridge._report_policy.assert_not_awaited()
     bridge._sync_missed.assert_awaited_once()
+
+
+@pytest.mark.parametrize("updated_at", [{}, {"updated_at": 0}, {"updated_at": -1}])
+@pytest.mark.parametrize("group_source", ["empty", "groups", "allowlist"])
+async def test_reconnect_preserves_local_policy_without_a_server_record(
+    updated_at, group_source, tmp_path,
+):
+    # A synthesized default never replaces local policy. Seed only without
+    # any server-side group state.
+    bridge = CwsBridge(config(), on_message=AsyncMock(), storage=FileStorage(tmp_path))
+    bridge._policy.dm_policy = "open"
+    bridge._policy.group_policy = "open"
+    bridge._policy.group_configs = {"local": {"mode": "smart", "allow_from": ["sender"]}}
+    bridge._group_mode_overrides = {"local": "smart"}
+    bridge._sync_owner_from_core = AsyncMock()
+    bridge._sync_missed = AsyncMock()
+    bridge._report_policy = AsyncMock()
+    bridge._http.get = AsyncMock(return_value={
+        "dm_policy": "owner",
+        "group_scope": "allowlist",
+        "groups": [
+            {"conversation_id": "server", "mode": "mention", "allow_from": ["*"]},
+        ] if group_source == "groups" else [],
+        "group_allowlist": ["server"] if group_source == "allowlist" else [],
+        **updated_at,
+    })
+
+    await bridge._on_reconnected()
+
+    assert bridge._policy.dm_policy == "open"
+    assert bridge._policy.group_policy == "open"
+    assert bridge._policy.group_configs == {"local": {"mode": "smart", "allow_from": ["sender"]}}
+    assert bridge._group_mode_overrides == {"local": "smart"}
+    assert bridge._report_policy.await_count == (1 if group_source == "empty" else 0)

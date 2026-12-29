@@ -231,7 +231,7 @@ class CwsBridge:
                     self._cfg.org_id = str(me.get("org_id") or "")
             self._policy.self_display_name = str(me.get("display_name") or "")
             await self._sync_owner_from_core()
-            await self._sync_policy_from_core(bootstrap=True)
+            await self._sync_policy_from_core()
         except CwsApiError as exc:
             self._log.warn("identity/owner resolve failed (non-fatal):", exc)
 
@@ -274,7 +274,7 @@ class CwsBridge:
             await self._notify_config_event("agent.config.owner_changed", change)
         return change is not None
 
-    async def _sync_policy_from_core(self, *, bootstrap: bool = False) -> None:
+    async def _sync_policy_from_core(self) -> None:
         if not self._cfg.member_id:
             return
         revision = self._policy_revision
@@ -290,13 +290,16 @@ class CwsBridge:
         if not isinstance(snapshot, dict):
             self._log.warn("agent policy snapshot is invalid")
             return
+        # Core synthesizes defaults until the agent has a saved policy.
+        if (snapshot.get("updated_at") or 0) <= 0:
+            if not snapshot.get("groups") and not snapshot.get("group_allowlist"):
+                await self._report_policy()
+            return
+
         dm_policy = snapshot.get("dm_policy")
         group_scope = snapshot.get("group_scope")
         if dm_policy not in _VALID_DM_POLICIES or group_scope not in _VALID_GROUP_POLICIES:
             self._log.warn("agent policy snapshot is invalid")
-            return
-        if bootstrap and snapshot.get("updated_at") == 0 and not snapshot.get("groups"):
-            await self._report_policy()
             return
 
         group_ids = set(snapshot.get("group_allowlist") or [])
