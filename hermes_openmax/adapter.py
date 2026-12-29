@@ -366,11 +366,19 @@ class CwsAdapter(BasePlatformAdapter):
             return False
 
         key = (source.chat_id, source.message_id)
-        policy = bridge._effective_policy(source.chat_id)
+        is_lifecycle = source.message_id.startswith("sys:")
+        policy = (
+            bridge._lifecycle_policy(source.chat_id)
+            if is_lifecycle
+            else bridge._effective_policy(source.chat_id)
+        )
         names = (policy.self_display_name, *policy.self_aliases)
         cached = self._role_messages.get(key)
         if cached and cached[1] == names and time.monotonic() - cached[2] < 600:
             msg = cached[0]
+        elif is_lifecycle:
+            logger.warning("[cws] cannot reauthorize group notice: cached message unavailable")
+            return False
         else:
             try:
                 detail = await bridge.comm.get_message(*key)

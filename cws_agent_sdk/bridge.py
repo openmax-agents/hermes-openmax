@@ -644,25 +644,15 @@ class CwsBridge:
         )
         info = await self._conversation_info(conversation_id)
         msg.conversation_type = info["type"]
-        from copy import deepcopy
-        from dataclasses import replace
-
-        effective = self._effective_policy(conversation_id)
-        lifecycle_policy = replace(
-            effective, group_configs=deepcopy(effective.group_configs)
+        policy = (
+            self._lifecycle_policy(conversation_id)
+            if msg.conversation_type == "group"
+            else self._effective_policy(conversation_id)
         )
-        if msg.conversation_type == "group":
-            # The original message already passed access control. Re-check
-            # group scope and allowFrom, but do not require this synthetic
-            # event to repeat the original mention payload.
-            lifecycle_policy.group_require_mention = False
-            group = lifecycle_policy.group_configs.get(conversation_id)
-            if group:
-                group["mode"] = "smart"
         decision = decide_inbound(
             msg,
             self_member_id=self._cfg.member_id,
-            cfg=lifecycle_policy,
+            cfg=policy,
             owner_member_id=self.owner_member_id,
             sender_owner_member_id=await self._sender_owner(msg),
         )
@@ -1224,6 +1214,18 @@ class CwsBridge:
                     msg.metadata["reply_to_text"] = labels
         except Exception as exc:  # noqa: BLE001 — quote context is best-effort
             self._log.warn("reply-context hydrate failed:", exc)
+
+    def _lifecycle_policy(self, conversation_id: str) -> AccessPolicyConfig:
+        """Recheck group access without requiring a synthetic notice to mention us."""
+        from copy import deepcopy
+        from dataclasses import replace
+
+        effective = self._effective_policy(conversation_id)
+        groups = deepcopy(effective.group_configs)
+        group = groups.get(conversation_id)
+        if group:
+            group["mode"] = "smart"
+        return replace(effective, group_require_mention=False, group_configs=groups)
 
     def _effective_policy(self, conversation_id: str) -> AccessPolicyConfig:
         """Apply a per-conversation group-mode override on top of the base policy."""

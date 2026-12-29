@@ -1,5 +1,6 @@
 """Regression coverage at the Hermes adapter and CWS transport boundaries."""
 
+import asyncio
 import importlib.util
 import sys
 from pathlib import Path
@@ -11,6 +12,7 @@ import pytest
 
 from cws_agent_sdk.access_policy import AccessPolicyConfig
 from cws_agent_sdk.bridge import CwsBridge
+from cws_agent_sdk.codec import FRAME_SYSTEM, Frame
 from cws_agent_sdk.config import CwsConfig
 from cws_agent_sdk.http import CwsHttpClient
 from cws_agent_sdk.providers import FileStorage
@@ -143,17 +145,17 @@ async def test_restored_roles_fail_closed(status, caplog, adapter):
     assert error_text not in caplog.text
 
 
-@pytest.mark.parametrize("configured", [True, False])
+@pytest.mark.parametrize("configured", [("ID", "SECRET"), (), ("ID",), ("SECRET",)])
 async def test_access_headers_cover_platform_http_and_websocket(configured, monkeypatch):
     # Checks wire arguments for every platform request entry point.
     headers = {"CF-Access-Client-Id": "test-id", "CF-Access-Client-Secret": "test-secret"}
     for suffix, value in (("ID", "test-id"), ("SECRET", "test-secret")):
         name = f"COCO_CF_ACCESS_CLIENT_{suffix}"
-        if configured:
+        if suffix in configured:
             monkeypatch.setenv(name, value)
         else:
             monkeypatch.delenv(name, raising=False)
-    expected = headers if configured else {}
+    expected = headers if len(configured) == 2 else {}
     seen = []
 
     def handle(request):
@@ -202,11 +204,12 @@ async def test_access_headers_cover_platform_http_and_websocket(configured, monk
                 yield frame
 
     def connect(url, **kwargs):
-        handshake.append(kwargs[ws_module._HEADER_OPTION])
+        handshake.append(kwargs.get(ws_module._HEADER_OPTION))
+        ws._stopping = True
         return Connection()
 
     monkeypatch.setattr(ws_module, "connect", connect)
-    await ws._run()
+    await asyncio.wait_for(ws._run(), timeout=2)
     assert handshake == [expected]
 
 
@@ -277,3 +280,95 @@ async def test_reconnect_preserves_local_policy_without_a_server_record(
     assert bridge._policy.group_configs == {"local": {"mode": "smart", "allow_from": ["sender"]}}
     assert bridge._group_mode_overrides == {"local": "smart"}
     assert bridge._report_policy.await_count == (1 if group_source == "empty" else 0)
+
+
+@pytest.mark.parametrize("event", ["message.recalled", "message.updated"])
+async def test_group_notices_recheck_sender_without_requiring_a_mention(adapter, event):
+    # A notice can pass without a mention, but a later allowFrom change still denies it.
+    bridge = adapter._bridge
+    bridge._conversation_info = AsyncMock(return_value={"type": "group"})
+    bridge.comm.get_message.return_value = {"content": {"body": {"text": "Updated"}}}
+    await bridge._handle_frame(Frame(FRAME_SYSTEM, {
+        "event": event, "conversation_id": "group",
+        "data": {"message_id": "123", "sender_id": "sender"},
+    }))
+    source = adapter.handle_message.await_args.args[0].source
+    assert await adapter.reauthorize_native_roles(source) is True
+    bridge._policy.group_configs["group"]["allow_from"] = ["another-member"]
+    assert await adapter.reauthorize_native_roles(source) is False
+    bridge._policy.group_policy = "disabled"
+    bridge._policy.group_configs["group"]["allow_from"] = ["sender"]
+    assert await adapter.reauthorize_native_roles(source) is False
+
+
+async def test_uncached_group_notice_cannot_be_restored_from_message_api(adapter, caplog):
+    # The synthetic ID has no message row and must never be sent to get_message.
+    source = adapter.build_source(
+        chat_id="group", chat_type="group", message_id="sys:recall:group:123",
+    )
+    assert await adapter.reauthorize_native_roles(source) is False
+    adapter._bridge.comm.get_message.assert_not_awaited()
+    assert "cached message unavailable" in caplog.text
+
+
+async def test_cached_roles_deny_a_group_that_became_silent(adapter):
+    # The access decision observes silent groups, but Hermes must never run a turn.
+    await adapter._on_inbound(incoming("group"))
+    source = adapter.handle_message.await_args.args[0].source
+    adapter._bridge._policy.group_configs["group"]["mode"] = "silent"
+    assert await adapter.reauthorize_native_roles(source) is False
+
+
+@pytest.mark.parametrize("message_id, conversation_id", [("456", "group"), ("123", "other")])
+async def test_restored_roles_deny_mismatched_message(adapter, message_id, conversation_id):
+    # A valid sender and mention cannot authorize a different message or conversation.
+    adapter._bridge.comm.get_message.return_value = {
+        "message": {
+            "id": message_id, "conversation_id": conversation_id,
+            "sender_id": "sender", "sender_type": "human", "mentions": ["agent"],
+        },
+    }
+    source = adapter.build_source(chat_id="group", chat_type="group", message_id="123")
+    assert await adapter.reauthorize_native_roles(source) is False
+
+
+async def test_policy_snapshot_cannot_overwrite_a_concurrent_config_event(adapter):
+    # A config event persisted during the GET wins over the in-flight snapshot.
+    bridge = adapter._bridge
+    bridge._report_policy = AsyncMock()
+
+    async def get_snapshot(_path):
+        await bridge._handle_frame(Frame(FRAME_SYSTEM, {
+            "event": "agent.config.dm_policy_changed", "data": {"policy": "allowlist"},
+        }))
+        return {"updated_at": 1, "dm_policy": "owner", "group_scope": "allowlist"}
+
+    bridge._http.get = get_snapshot
+    await bridge._sync_policy_from_core()
+    assert bridge._policy.dm_policy == "allowlist"
+    bridge._report_policy.assert_awaited_once()
+
+
+async def test_policy_snapshot_uses_allowlist_membership_as_the_group_scope(adapter):
+    # Ignore out-of-scope rows and supply defaults for members without a row.
+    bridge = adapter._bridge
+    bridge._http.get = AsyncMock(return_value={
+        "updated_at": 1, "dm_policy": "owner", "group_scope": "allowlist",
+        "group_allowlist": ["listed"],
+        "groups": [{"conversation_id": "unlisted", "mode": "smart", "allow_from": ["sender"]}],
+    })
+    await bridge._sync_policy_from_core()
+    assert bridge._policy.group_configs == {"listed": {"mode": "mention", "allow_from": ["*"]}}
+
+
+@pytest.mark.parametrize("invalid_field", ["dm_policy", "group_scope"])
+async def test_invalid_policy_snapshot_preserves_local_access(adapter, invalid_field):
+    # An invalid enum rejects the whole snapshot, including valid sibling fields.
+    bridge = adapter._bridge
+    bridge._policy.dm_policy = "open"
+    snapshot = {"updated_at": 1, "dm_policy": "owner", "group_scope": "disabled"}
+    snapshot[invalid_field] = "invalid"
+    bridge._http.get = AsyncMock(return_value=snapshot)
+    await bridge._sync_policy_from_core()
+    assert bridge._policy.dm_policy == "open"
+    assert bridge._policy.group_policy == "allowlist"
