@@ -18,6 +18,7 @@ import asyncio
 import logging
 import time
 from collections import OrderedDict
+from copy import deepcopy
 from typing import Any, Dict, Optional
 
 from gateway.platforms.base import (
@@ -28,7 +29,7 @@ from gateway.platforms.base import (
 )
 
 from cws_agent_sdk import CwsBridge, CwsConfig, InboundMessage
-from cws_agent_sdk.access_policy import AccessPolicyConfig
+from cws_agent_sdk.access_policy import AccessPolicyConfig, _text_mentions_name, decide_inbound
 from cws_agent_sdk.providers import FileStorage
 from .behavior import (
     build_workspace_orientation_from_core,
@@ -138,6 +139,9 @@ class CwsAdapter(BasePlatformAdapter):
         self._agent_causation: "OrderedDict[tuple[str, str], tuple[Dict[str, Any], float]]" = (
             OrderedDict()
         )
+        self._role_messages: OrderedDict[
+            tuple[str, str], tuple[InboundMessage, tuple[str, ...], float]
+        ] = OrderedDict()
         CwsAdapter._last_instance = self
 
     # -- lifecycle -----------------------------------------------------
@@ -323,6 +327,90 @@ class CwsAdapter(BasePlatformAdapter):
             "[cws] config event %s: %s", event, {k: data.get(k) for k in list(data)[:6]}
         )
 
+    def _remember_role_message(
+        self, msg: InboundMessage, names: tuple[str, ...]
+    ) -> InboundMessage:
+        # Keep only policy inputs. Textual @mentions are matched using the
+        # same Unicode boundary rules as normal SDK delivery.
+        mentioned_names = [name for name in names if _text_mentions_name(msg.text, name)]
+        evidence = InboundMessage(
+            message_id=msg.message_id,
+            conversation_id=msg.conversation_id,
+            org_id="",
+            conversation_type="group",
+            text="\n".join(f"@{name}" for name in mentioned_names),
+            sender_id=msg.sender_id,
+            sender_type=msg.sender_type,
+            mentions=deepcopy(msg.mentions),
+        )
+        key = (msg.conversation_id, msg.message_id)
+        now = time.monotonic()
+        self._role_messages[key] = (evidence, names, now)
+        self._role_messages.move_to_end(key)
+        while self._role_messages:
+            _, _, seen = next(iter(self._role_messages.values()))
+            if len(self._role_messages) <= 2048 and now - seen < 600:
+                break
+            self._role_messages.popitem(last=False)
+        return evidence
+
+    async def reauthorize_native_roles(self, source) -> bool:
+        """Reevaluate CWS group access when Hermes admits or restores a turn."""
+        bridge = self._bridge
+        if (
+            bridge is None or bridge._policy is None or not bridge._cfg.member_id
+            or source.platform != self.platform or source.chat_type != "group"
+            or not source.chat_id or not source.message_id
+        ):
+            logger.warning("[cws] cannot reauthorize group message: missing context or policy")
+            return False
+
+        key = (source.chat_id, source.message_id)
+        is_lifecycle = source.message_id.startswith("sys:")
+        policy = (
+            bridge._lifecycle_policy(source.chat_id)
+            if is_lifecycle
+            else bridge._effective_policy(source.chat_id)
+        )
+        names = (policy.self_display_name, *policy.self_aliases)
+        cached = self._role_messages.get(key)
+        if cached and cached[1] == names and time.monotonic() - cached[2] < 600:
+            msg = cached[0]
+        elif is_lifecycle:
+            logger.warning("[cws] cannot reauthorize group notice: cached message unavailable")
+            return False
+        else:
+            try:
+                detail = await bridge.comm.get_message(*key)
+                raw = detail.get("message") or detail
+                if not raw.get("sender_id") or str(raw.get("sender_type", "")).lower() not in (
+                    "human", "agent", "system"
+                ):
+                    raise ValueError("missing sender")
+                msg = bridge._normalize(detail, source.chat_id, 0)
+            except Exception:  # noqa: BLE001 — transport failures must deny the turn
+                logger.warning("[cws] cannot reauthorize group message: message lookup failed")
+                return False
+            if self._bridge is not bridge or bridge._policy is None:
+                logger.warning("[cws] cannot reauthorize group message: policy unavailable")
+                return False
+            policy = bridge._effective_policy(source.chat_id)
+            if msg is None or (msg.conversation_id, msg.message_id) != key:
+                logger.warning("[cws] cannot reauthorize group message: missing or mismatched message")
+                return False
+            names = (policy.self_display_name, *policy.self_aliases)
+            msg = self._remember_role_message(msg, names)
+        if not msg.sender_id or msg.sender_type not in ("human", "agent", "system"):
+            logger.warning("[cws] cannot reauthorize group message: missing sender")
+            return False
+        decision = decide_inbound(
+            msg,
+            self_member_id=bridge._cfg.member_id,
+            owner_member_id=bridge.owner_member_id,
+            cfg=policy,
+        )
+        return decision.handle and decision.reason != "group_silent"
+
     # -- inbound: CWS -> gateway ----------------------------------------
 
     async def _on_inbound(self, msg: InboundMessage) -> None:
@@ -355,6 +443,10 @@ class CwsAdapter(BasePlatformAdapter):
             self._readonly_message_ids.move_to_end(msg.message_id)
             while len(self._readonly_message_ids) > 1024:
                 self._readonly_message_ids.popitem(last=False)
+        bridge = self._bridge
+        if msg.conversation_type != "dm" and bridge and getattr(bridge, "_policy", None):
+            policy = bridge._effective_policy(msg.conversation_id)
+            self._remember_role_message(msg, (policy.self_display_name, *policy.self_aliases))
         # OpenMax groups are conversation-scoped. Do not pass the sender as the
         # session participant, otherwise Hermes creates one session per member
         # instead of one shared session per group.
@@ -383,12 +475,6 @@ class CwsAdapter(BasePlatformAdapter):
             ),
             media_urls=[m["path"] for m in msg.media if m.get("path")],
             media_types=[m.get("type", "") for m in msg.media],
-            metadata={
-                "cws_org_id": msg.org_id,
-                "cws_seq": msg.seq,
-                "cws_inbox_seq": msg.metadata.get("cws_inbox_seq"),
-                **msg.metadata,
-            },
             channel_prompt=self._orientation or None,
             channel_context="\n\n".join(
                 part

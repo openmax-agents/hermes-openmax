@@ -77,7 +77,9 @@ class CwsHttpClient:
         for attempt in (1, 2):
             token = await self._tokens.get_access_token()
             resp = await self._http.get(
-                url, params=params, headers={"Authorization": f"Bearer {token}"}
+                url,
+                params=params,
+                headers={"Authorization": f"Bearer {token}", **self._cfg.extra_headers},
             )
             if resp.status_code == 401 and attempt == 1:
                 self._tokens.invalidate()

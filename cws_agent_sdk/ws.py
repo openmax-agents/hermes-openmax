@@ -15,7 +15,13 @@ import asyncio
 import random
 from typing import Awaitable, Callable, Optional
 
-import websockets
+try:
+    from websockets.asyncio.client import connect
+    _HEADER_OPTION = "additional_headers"
+except ImportError:  # websockets 12
+    from websockets.legacy.client import connect
+    _HEADER_OPTION = "extra_headers"
+
 from websockets.exceptions import ConnectionClosed
 
 from .codec import (
@@ -151,11 +157,12 @@ class CwsWsClient:
                         f"{base}/ws"  # accept ws_url given with or without the /ws path
                     )
                 url = f"{base}?ticket={ticket}&device_id={self._cfg.device_id}"
-                async with websockets.connect(
+                async with connect(
                     url,
                     ping_interval=self._cfg.ws_ping_interval_s,
                     ping_timeout=self._cfg.ws_ping_interval_s,
                     max_size=64 * 1024,
+                    **{_HEADER_OPTION: self._cfg.extra_headers},
                 ) as conn:
                     self._conn = conn
                     self._connected.set()

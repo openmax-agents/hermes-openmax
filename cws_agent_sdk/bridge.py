@@ -20,6 +20,8 @@ import time
 from collections import OrderedDict, deque
 from typing import Awaitable, Callable, Optional
 
+import httpx
+
 from .access_policy import AccessPolicyConfig, _is_mentioned, decide_inbound
 from .codec import FRAME_MESSAGE, FRAME_SYNC, FRAME_SYSTEM, Frame, encode_typing
 from .config import CwsConfig
@@ -139,6 +141,7 @@ class CwsBridge:
             logger=self._log,
         )
         self._policy = policy or AccessPolicyConfig()
+        self._policy_revision = 0  # reject snapshots overtaken by an in-flight update
         self._group_mode_overrides: dict[str, str] = {}  # conv_id -> raw mode
         self.owner_member_id: str = ""
         self._load_policy_state()
@@ -228,7 +231,7 @@ class CwsBridge:
                     self._cfg.org_id = str(me.get("org_id") or "")
             self._policy.self_display_name = str(me.get("display_name") or "")
             await self._sync_owner_from_core()
-            await self._report_policy()
+            await self._sync_policy_from_core()
         except CwsApiError as exc:
             self._log.warn("identity/owner resolve failed (non-fatal):", exc)
 
@@ -270,6 +273,54 @@ class CwsBridge:
         if notify and change:
             await self._notify_config_event("agent.config.owner_changed", change)
         return change is not None
+
+    async def _sync_policy_from_core(self) -> None:
+        if not self._cfg.member_id:
+            return
+        revision = self._policy_revision
+        try:
+            snapshot = await self._http.get(
+                f"/api/v1/agents/{self._cfg.member_id}/policy"
+            )
+        except (CwsApiError, OSError, ValueError, httpx.HTTPError):
+            self._log.warn("agent policy sync failed; retaining local policy")
+            return
+        if revision != self._policy_revision:
+            return
+        if not isinstance(snapshot, dict):
+            self._log.warn("agent policy snapshot is invalid")
+            return
+        # Core synthesizes defaults until the agent has a saved policy.
+        if (snapshot.get("updated_at") or 0) <= 0:
+            if not snapshot.get("groups") and not snapshot.get("group_allowlist"):
+                await self._report_policy()
+            return
+
+        dm_policy = snapshot.get("dm_policy")
+        group_scope = snapshot.get("group_scope")
+        if dm_policy not in _VALID_DM_POLICIES or group_scope not in _VALID_GROUP_POLICIES:
+            self._log.warn("agent policy snapshot is invalid")
+            return
+
+        group_ids = set(snapshot.get("group_allowlist") or [])
+        groups = {
+            group["conversation_id"]: {
+                "mode": group["mode"],
+                "allow_from": list(group.get("allow_from") or []),
+            }
+            for group in snapshot.get("groups") or []
+            if group_scope != "allowlist" or group["conversation_id"] in group_ids
+        }
+        for conversation_id in group_ids:
+            groups.setdefault(conversation_id, {"mode": "mention", "allow_from": ["*"]})
+        self._policy.dm_policy = dm_policy
+        self._policy.dm_allowlist = list(snapshot.get("dm_allowlist") or [])
+        self._policy.group_policy = group_scope
+        self._policy.group_configs = groups
+        self._group_mode_overrides = {
+            conversation_id: group["mode"] for conversation_id, group in groups.items()
+        }
+        self._save_policy_state()
 
     async def _report_policy(self) -> None:
         if not self._cfg.member_id:
@@ -323,12 +374,12 @@ class CwsBridge:
             if not self._running:
                 return
             await self._sync_owner_from_core(notify=True)
-            await self._report_policy()
+            await self._sync_policy_from_core()
 
     async def _on_reconnected(self) -> None:
         # Refresh control-plane state before replaying missed user messages.
         await self._sync_owner_from_core(notify=True)
-        await self._report_policy()
+        await self._sync_policy_from_core()
         await self._sync_missed()
 
     async def _notify_config_event(self, event: str, data: dict) -> None:
@@ -593,25 +644,15 @@ class CwsBridge:
         )
         info = await self._conversation_info(conversation_id)
         msg.conversation_type = info["type"]
-        from copy import deepcopy
-        from dataclasses import replace
-
-        effective = self._effective_policy(conversation_id)
-        lifecycle_policy = replace(
-            effective, group_configs=deepcopy(effective.group_configs)
+        policy = (
+            self._lifecycle_policy(conversation_id)
+            if msg.conversation_type == "group"
+            else self._effective_policy(conversation_id)
         )
-        if msg.conversation_type == "group":
-            # The original message already passed access control. Re-check
-            # group scope and allowFrom, but do not require this synthetic
-            # event to repeat the original mention payload.
-            lifecycle_policy.group_require_mention = False
-            group = lifecycle_policy.group_configs.get(conversation_id)
-            if group:
-                group["mode"] = "smart"
         decision = decide_inbound(
             msg,
             self_member_id=self._cfg.member_id,
-            cfg=lifecycle_policy,
+            cfg=policy,
             owner_member_id=self.owner_member_id,
             sender_owner_member_id=await self._sender_owner(msg),
         )
@@ -1174,6 +1215,18 @@ class CwsBridge:
         except Exception as exc:  # noqa: BLE001 — quote context is best-effort
             self._log.warn("reply-context hydrate failed:", exc)
 
+    def _lifecycle_policy(self, conversation_id: str) -> AccessPolicyConfig:
+        """Recheck group access without requiring a synthetic notice to mention us."""
+        from copy import deepcopy
+        from dataclasses import replace
+
+        effective = self._effective_policy(conversation_id)
+        groups = deepcopy(effective.group_configs)
+        group = groups.get(conversation_id)
+        if group:
+            group["mode"] = "smart"
+        return replace(effective, group_require_mention=False, group_configs=groups)
+
     def _effective_policy(self, conversation_id: str) -> AccessPolicyConfig:
         """Apply a per-conversation group-mode override on top of the base policy."""
         mode = self._group_mode_overrides.get(conversation_id, "")
@@ -1446,6 +1499,7 @@ class CwsBridge:
         return future.result(timeout=10)
 
     def _save_policy_state(self) -> None:
+        self._policy_revision += 1
         self._storage.write_json(
             _POLICY_KEY,
             {
