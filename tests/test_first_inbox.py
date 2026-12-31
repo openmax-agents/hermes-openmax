@@ -447,3 +447,41 @@ async def test_first_catchup_retries_temporary_message_lookup_before_advancing(t
         assert storage.read_json("sync_seq.json")["seq"] == 2
     finally:
         await bridge.stop()
+
+
+async def test_first_catchup_retries_temporary_sync_failure_without_reconnect(
+    tmp_path, monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from cws_agent_sdk import bridge as bridge_module
+
+    storage = FileStorage(tmp_path)
+    storage.write_json("sync_seq.json", {"inbox_started": True})
+    bridge = make_bridge(tmp_path, AsyncMock())
+    bridge._running = True
+    bridge._ws.is_open = lambda: True
+    bridge._ack_reaction = ""
+    bridge.comm.messages["conv-1:1"] = detail(1, seq=1)
+    bridge.comm.sync = AsyncMock(side_effect=[
+        CwsApiError("temporarily unavailable", status=503),
+        {"events": [inbox_event(1)], "has_more": False},
+    ])
+
+    async def skip_retry_delay(_seconds):
+        await asyncio.sleep(0)
+
+    retry_delay = AsyncMock(side_effect=skip_retry_delay)
+    monkeypatch.setattr(bridge_module, "asyncio", SimpleNamespace(
+        create_task=asyncio.create_task, Event=asyncio.Event, sleep=retry_delay,
+    ))
+    try:
+        bridge._start_first_sync()
+        await asyncio.wait_for(bridge._first_sync_task, 1)
+        retry_delay.assert_awaited_once_with(1.0)
+        assert [call.args[0] for call in bridge.comm.sync.await_args_list] == [0, 0]
+        bridge._on_message.assert_awaited_once()
+        assert bridge._on_message.await_args.args[0].message_id == "1"
+        assert bridge.comm.sync_acks == [1]
+    finally:
+        await bridge.stop()
