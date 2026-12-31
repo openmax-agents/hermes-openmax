@@ -18,7 +18,6 @@ from hermes_openmax.tools import handle_comm
 
 DETAIL = "/api/v1/conversations/topic"
 ROSTER = "/api/v1/conversations/group/members"
-POST = DETAIL + "/messages"
 
 
 def mention(member_id):
@@ -30,17 +29,19 @@ class FakeBff:
         self.reads = []
         self.sends = []
         self.intercept = None
+        self.conversation_id = "topic"
         self.conversation = {"type": "GROUP", "parent_conversation_id": "group"}
         self.config = CwsConfig("https://fake.invalid", "wss://fake.invalid", "test-key")
 
     async def handle(self, request):
         assert request.url.host == "fake.invalid"
         path = request.url.path
+        detail = f"/api/v1/conversations/{self.conversation_id}"
         if request.method == "GET":
             self.reads.append(path)
             if self.intercept:
                 await self.intercept(path)
-            if path == DETAIL:
+            if path == detail:
                 data = self.conversation
             elif path == ROSTER:
                 data = [
@@ -53,9 +54,9 @@ class FakeBff:
             else:
                 pytest.fail(f"Unexpected read {path}")
         else:
-            assert path == POST
+            assert path == f"{detail}/messages"
             self.sends.append(json.loads(request.content))
-            data = {"id": "out", "conversation_id": "topic"}
+            data = {"id": "out", "conversation_id": self.conversation_id}
         return httpx.Response(200, json={"data": data, "request_id": "test"})
 
     def http(self):
@@ -91,15 +92,19 @@ async def test_plain_text_skips_roster(fixture):
     }
 
 
-async def test_parent_roster_and_name_boundaries(fixture):
+@pytest.mark.parametrize("conversation_id", ["group", "topic"])
+async def test_group_roster_and_name_boundaries(fixture, conversation_id):
     fake, comm = fixture
+    fake.conversation_id = conversation_id
+    if conversation_id == "group":
+        fake.conversation = {"type": "GROUP"}
     for text, member in [
         ("@张三 看一下", "zhang"), ("@Anna", None), ("@ann.chen", None), ("@Ann_x", None),
         ("@Ann.", "ann"), ("@Ann-", "ann"), ("@Ann，", "ann"), ("@alice wong", "wong"),
     ]:
-        await comm.send_text("topic", text)
+        await comm.send_text(conversation_id, text)
         assert fake.sends[-1].get("mentions") == (mention(member) if member else None), text
-    assert fake.reads == [DETAIL, ROSTER]
+    assert fake.reads == [f"/api/v1/conversations/{conversation_id}", ROSTER]
     assert fake.sends[-1]["content"]["body"]["text"] == "@Alice Wong"
 
 

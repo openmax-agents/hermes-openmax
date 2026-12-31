@@ -1616,8 +1616,6 @@ class CwsBridge:
             },
         )
 
-    # -- outbound mention canonicalization (zylos mention.js parity) -----------
-
     # -- small state helpers ---------------------------------------------------
 
     def _mark_seen(self, key: str) -> None:
