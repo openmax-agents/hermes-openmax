@@ -174,6 +174,7 @@ class CwsBridge:
         sync_state = storage.read_json(_SYNC_SEQ_KEY) or {}
         self._sync_seq = int(sync_state.get("seq", 0))
         self._inbox_started = sync_state.get("inbox_started") is True
+        self._first_sync_pending = False
         self._first_sync_task: Optional[asyncio.Task] = None
         self._sync_lock = asyncio.Lock()
         self._owner_sync_lock = asyncio.Lock()
@@ -206,7 +207,7 @@ class CwsBridge:
             )
         # First install seeks to the inbox end; later starts replay from the
         # persisted cursor. Both run off the connect path.
-        if self._inbox_started and self._sync_seq == 0:
+        if self._inbox_started and (self._sync_seq == 0 or self._first_sync_pending):
             self._start_first_sync()
         else:
             self._spawn_bg(self._initialize_or_sync(), "cws-initial-sync")
@@ -252,6 +253,7 @@ class CwsBridge:
 
     def _start_first_sync(self) -> None:
         if self._first_sync_task is None or self._first_sync_task.done():
+            self._first_sync_pending = True
             self._first_sync_task = self._spawn_bg(
                 self._catch_up_new_inbox(), "cws-first-inbox-sync"
             )
@@ -267,6 +269,7 @@ class CwsBridge:
             try:
                 async with self._sync_lock:
                     await self._sync_missed_unlocked(initial=True)
+                self._first_sync_pending = False
                 return
             except Exception as exc:
                 self._log.warn("initial inbox catch-up failed:", exc)
@@ -291,12 +294,12 @@ class CwsBridge:
             self._control_sync_task = None
         for task in list(self._bg_tasks):
             task.cancel()
+        if was_running:
+            self._storage.write_json(_DEDUP_KEY, list(self._seen.keys()))
         await self._ws.stop()
         await self._http.aclose()
         await self._tokens.aclose()
         self._loop = None
-        if was_running:
-            self._storage.write_json(_DEDUP_KEY, list(self._seen.keys()))
 
     async def _resolve_identity(self) -> None:
         """Fill member_id from /me when unset; pull authoritative owner."""
@@ -457,7 +460,7 @@ class CwsBridge:
         # Refresh control-plane state before replaying missed user messages.
         await self._sync_owner_from_core(notify=True)
         await self._sync_policy_from_core()
-        if self._inbox_started and self._sync_seq == 0:
+        if self._inbox_started and (self._sync_seq == 0 or self._first_sync_pending):
             self._start_first_sync()
         else:
             await self._sync_missed()
@@ -880,7 +883,8 @@ class CwsBridge:
         await self._deliver_by_id(conversation_id, message_id, seq, frame=frame)
 
     async def _deliver_by_id(
-        self, conversation_id: str, message_id, seq: int, frame: Optional[Frame] = None
+        self, conversation_id: str, message_id, seq: int, frame: Optional[Frame] = None,
+        *, initial: bool = False,
     ) -> None:
         key = f"{conversation_id}:{message_id}"
         if key in self._seen:
@@ -900,13 +904,21 @@ class CwsBridge:
             if key in self._seen:
                 await self._advance(conversation_id, 0, inbox_seq=seq)
                 return
-            await self._deliver_by_id(conversation_id, message_id, seq)
+            await self._deliver_by_id(conversation_id, message_id, seq, initial=initial)
             return
         self._inflight.add(key)
         done = asyncio.Event()
         self._inflight_done[key] = done
         try:
-            detail = await self.comm.get_message(conversation_id, message_id)
+            try:
+                detail = await self.comm.get_message(conversation_id, message_id)
+            except CwsApiError as exc:
+                if not initial or exc.status not in (403, 404):
+                    raise
+                self._log.warn("skipping unavailable message during first catch-up:", key, exc.status)
+                self._mark_seen(key)
+                await self._advance(conversation_id, 0, inbox_seq=seq)
+                return
             # /sync carries the org-level inbox watermark in event.seq.  A
             # realtime message frame may carry only a conversation-local seq;
             # use detail.inbox_seq when the server provides it and otherwise do
@@ -1446,6 +1458,7 @@ class CwsBridge:
                     str(ev.get("conversation_id", "")),
                     ev.get("message_id"),
                     int(ev.get("seq") or 0),
+                    initial=initial,
                 )
             if not res.get("has_more"):
                 return

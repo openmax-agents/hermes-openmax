@@ -47,6 +47,8 @@ ln -s /path/to/hermes-openmax/hermes_openmax ~/.hermes/plugins/hermes-openmax
 hermes gateway restart
 ```
 
+Hermes Agent 0.16.0 or later is recommended for automatic startup retries.
+
 Directory loading bootstraps only the checkout's sibling `cws_agent_sdk`
 package. It never installs dependencies at runtime. If that sibling package is
 missing, startup logs an explicit installation error instead of leaving the
