@@ -407,3 +407,43 @@ async def test_stop_saves_dedup_before_waiting_for_socket(tmp_path):
     finally:
         socket_close_release.set()
         await stopped
+
+
+@pytest.mark.asyncio
+async def test_first_catchup_retries_temporary_message_lookup_before_advancing(tmp_path):
+    storage = FileStorage(tmp_path)
+    storage.write_json("sync_seq.json", {"inbox_started": True})
+    bridge = make_bridge(tmp_path, AsyncMock())
+    bridge._running = True
+    bridge._ws.is_open = lambda: True
+    failed_lookup = asyncio.Event()
+    recovered_cursor = []
+
+    async def lookup(_conversation_id, message_id):
+        if message_id == 1:
+            if not failed_lookup.is_set():
+                failed_lookup.set()
+                raise CwsApiError("temporarily unavailable", status=503)
+            recovered_cursor.append(storage.read_json("sync_seq.json").get("seq", 0))
+        return detail(message_id, seq=message_id)
+
+    async def sync(cursor, _device_id):
+        return {"events": [inbox_event(seq) for seq in (1, 2) if seq > cursor]}
+
+    bridge.comm.get_message = AsyncMock(side_effect=lookup)
+    bridge.comm.sync = AsyncMock(side_effect=sync)
+    try:
+        bridge._start_first_sync()
+        await asyncio.wait_for(failed_lookup.wait(), 1)
+        bridge._on_message.assert_not_awaited()
+        assert storage.read_json("sync_seq.json").get("seq", 0) == 0
+        assert bridge.comm.sync_acks == []
+
+        await asyncio.wait_for(bridge._first_sync_task, 3)
+        assert recovered_cursor == [0]
+        assert [call.args[0].message_id for call in bridge._on_message.await_args_list] == ["1", "2"]
+        assert [call.args[0] for call in bridge.comm.sync.await_args_list] == [0, 0]
+        assert bridge.comm.sync_acks == [1, 2]
+        assert storage.read_json("sync_seq.json")["seq"] == 2
+    finally:
+        await bridge.stop()
