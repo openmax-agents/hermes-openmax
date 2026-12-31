@@ -404,11 +404,22 @@ async def test_unfinished_first_catchup_resumes_after_reconnect_at_positive_curs
         return {"events": [inbox_event(i) for i in (1, 2) if i > cursor]}
 
     bridge.comm.sync = AsyncMock(side_effect=sync)
+    first_retry = asyncio.Event()
+    yield_for_retry = retry_delay.side_effect
+
+    async def wait_for_first_retry(seconds):
+        if seconds == 1.0 and not first_retry.is_set():
+            await first_retry.wait()
+        else:
+            await yield_for_retry(seconds)
+
+    retry_delay.side_effect = wait_for_first_retry
     try:
         bridge._start_first_sync()
         await asyncio.wait_for(failed.wait(), 1)
         assert storage.read_json("sync_seq.json")["seq"] == 1
         bridge._cancel_first_sync()
+        first_retry.set()
         await bridge._on_reconnected()
         await asyncio.wait_for(bridge._first_sync_task, 3)
         assert delivered == [1, 2, 2, 2]
@@ -466,6 +477,16 @@ async def test_first_catchup_retries_temporary_message_lookup_before_advancing(t
 
     bridge.comm.get_message = AsyncMock(side_effect=lookup)
     bridge.comm.sync = AsyncMock(side_effect=sync)
+    first_retry = asyncio.Event()
+    yield_for_retry = retry_delay.side_effect
+
+    async def wait_for_first_retry(seconds):
+        if seconds == 1.0 and not first_retry.is_set():
+            await first_retry.wait()
+        else:
+            await yield_for_retry(seconds)
+
+    retry_delay.side_effect = wait_for_first_retry
     try:
         bridge._start_first_sync()
         await asyncio.wait_for(failed_lookup.wait(), 1)
@@ -473,6 +494,7 @@ async def test_first_catchup_retries_temporary_message_lookup_before_advancing(t
         assert storage.read_json("sync_seq.json").get("seq", 0) == 0
         assert bridge.comm.sync_acks == []
 
+        first_retry.set()
         await asyncio.wait_for(bridge._first_sync_task, 3)
         assert recovered_cursor == [0]
         assert [call.args[0].message_id for call in bridge._on_message.await_args_list] == ["1", "2"]
