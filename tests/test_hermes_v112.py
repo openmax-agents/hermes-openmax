@@ -394,6 +394,8 @@ async def test_connect_consumes_new_member_marker_and_delivers_existing_message(
     storage = FileStorage(tmp_path)
     identity = {"org_id": "org", "member_id": "agent"}
     storage.write_json("new-member.json", identity)
+    storage.write_json("sync_seq.json", {"seq": 99})
+    storage.write_json("dedup.json", ["conv-1:1"])
     fake_comm = FakeComm()
     fake_comm.messages["conv-1:1"] = detail(1, seq=1)
 

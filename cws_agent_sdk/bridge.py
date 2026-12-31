@@ -26,7 +26,7 @@ import httpx
 from .access_policy import AccessPolicyConfig, _is_mentioned, decide_inbound
 from .codec import FRAME_MESSAGE, FRAME_SYNC, FRAME_SYSTEM, Frame, encode_typing
 from .config import CwsConfig
-from .errors import CwsApiError
+from .errors import CwsApiError, CwsAuthError
 from .http import CwsHttpClient
 from .providers import FileStorage, Logger, StdLogger
 from .reporters import (
@@ -912,7 +912,7 @@ class CwsBridge:
         try:
             try:
                 detail = await self.comm.get_message(conversation_id, message_id)
-            except CwsApiError as exc:
+            except (CwsApiError, CwsAuthError) as exc:
                 if not initial or exc.status not in (403, 404):
                     raise
                 self._log.warn("skipping unavailable message during first catch-up:", key, exc.status)

@@ -30,7 +30,7 @@ Hermes Gateway                   # sessions, queueing, interrupts, cron, auth
 
 Delivery invariant: the SDK advances its read/sync watermarks **only after**
 the adapter's `handle_message` returns without raising. A failed delivery is
-replayed via `POST /api/v1/sync` on the next connect.
+replayed via `POST /api/v1/sync`.
 
 ## Install
 
