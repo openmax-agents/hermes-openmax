@@ -307,22 +307,34 @@ class CwsBridge:
                 if not self._cfg.org_id:
                     self._cfg.org_id = str(me.get("org_id") or "")
             self._policy.self_display_name = str(me.get("display_name") or "")
-            await self._sync_owner_from_core()
-            await self._sync_policy_from_core()
         except CwsApiError as exc:
+            if not self.owner_member_id:
+                raise
             self._log.warn("identity/owner resolve failed (non-fatal):", exc)
+            return
 
-    async def _sync_owner_from_core(self, *, notify: bool = False) -> bool:
+        await self._sync_owner_from_core(require_record=not self.owner_member_id)
+        await self._sync_policy_from_core()
+
+    async def _sync_owner_from_core(
+        self, *, notify: bool = False, require_record: bool = False
+    ) -> bool:
         """Reconcile the local owner cache from Core's authenticated member view."""
         member_id = self._cfg.member_id
         if not member_id:
+            if require_record:
+                raise ValueError("Owner lookup requires a member ID")
             return False
 
         change: Optional[dict] = None
         async with self._owner_sync_lock:
             try:
                 member = await self.core.get_member(member_id)
+                if not isinstance(member, dict) or member.get("member_id") != member_id:
+                    raise ValueError("Owner lookup returned an invalid member record")
             except Exception as exc:  # noqa: BLE001 — control sync is best-effort
+                if require_record:
+                    raise
                 self._log.warn("owner sync failed; keeping local owner:", exc)
                 return False
 
