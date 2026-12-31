@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import time
 from collections import OrderedDict, deque
 from typing import Awaitable, Callable, Optional
@@ -47,6 +48,7 @@ from .token import TokenManager
 from .types import InboundMessage, SendReceipt
 from .ws import CwsWsClient
 
+_NEW_MEMBER_KEY = "new-member.json"
 _SYNC_SEQ_KEY = "sync_seq.json"
 _DEDUP_KEY = "dedup.json"
 _POLICY_KEY = "policy.json"
@@ -97,8 +99,10 @@ class CwsBridge:
         on_config_event: Optional[Callable[[str, dict], Awaitable[None]]] = None,
         ack_reaction: str = "eyes",  # "" disables the received-ack reaction
         ack_reaction_ttl_s: float = 600.0,
+        consume_new_member: bool = False,
     ):
         self._cfg = cfg
+        self._consume_new_member = consume_new_member
         self._storage = storage
         self._on_message = on_message
         self._log = logger or StdLogger("[cws-bridge]")
@@ -137,6 +141,7 @@ class CwsBridge:
             ticket_provider=self._tokens.get_ws_ticket,
             on_frame=self._handle_frame,
             on_reconnected=self._on_reconnected,
+            on_disconnected=self._cancel_first_sync,
             on_auth_reset=self._tokens.invalidate,
             logger=self._log,
         )
@@ -166,9 +171,10 @@ class CwsBridge:
         self._agent_turns: "OrderedDict[str, deque[float]]" = OrderedDict()
         self._agent_fingerprints: "OrderedDict[str, float]" = OrderedDict()
         self._agent_loop_admitted: "OrderedDict[str, None]" = OrderedDict()
-        self._sync_seq: int = int(
-            (storage.read_json(_SYNC_SEQ_KEY) or {}).get("seq", 0)
-        )
+        sync_state = storage.read_json(_SYNC_SEQ_KEY) or {}
+        self._sync_seq = int(sync_state.get("seq", 0))
+        self._inbox_started = sync_state.get("inbox_started") is True
+        self._first_sync_task: Optional[asyncio.Task] = None
         self._sync_lock = asyncio.Lock()
         self._owner_sync_lock = asyncio.Lock()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -179,6 +185,8 @@ class CwsBridge:
     async def start(self) -> None:
         # Fail fast on bad credentials before going async.
         self._loop = asyncio.get_running_loop()
+        if self._consume_new_member:
+            await self._prepare_new_inbox()
         await self._tokens.get_access_token()
         await self._resolve_identity()
         self._running = True
@@ -198,16 +206,83 @@ class CwsBridge:
             )
         # First install seeks to the inbox end; later starts replay from the
         # persisted cursor. Both run off the connect path.
-        self._spawn_bg(self._initialize_or_sync(), "cws-initial-sync")
+        if self._inbox_started and self._sync_seq == 0:
+            self._start_first_sync()
+        else:
+            self._spawn_bg(self._initialize_or_sync(), "cws-initial-sync")
+
+    async def _prepare_new_inbox(self) -> None:
+        raw = self._storage.read(_NEW_MEMBER_KEY)
+        if raw is None:
+            return
+        try:
+            marker = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            marker = None
+        if not isinstance(marker, dict) or not all(
+            isinstance(marker.get(key), str) and marker[key]
+            for key in ("org_id", "member_id")
+        ):
+            self._log.warn("ignoring invalid new-member.json")
+            return
+
+        await self._tokens.exchange_current_key()
+        identity = await self.core.me()
+        org_id = identity.get("org_id")
+        member_id = identity.get("member_id")
+        if not org_id or not member_id:
+            raise ValueError("missing authenticated organization or member")
+        self._cfg.org_id = str(org_id)
+        self._cfg.member_id = str(member_id)
+        if org_id != marker["org_id"] or member_id != marker["member_id"]:
+            self._log.warn("ignoring new-member.json for another identity")
+            return
+
+        status = await self.comm.sync_status()
+        delivered = status["last_delivered_seq"]
+        if type(delivered) is not int or delivered < 0:
+            raise ValueError("invalid sync status last_delivered_seq")
+        if delivered == 0:
+            self._storage.write_json(_DEDUP_KEY, [])
+            self._storage.write_json(_SYNC_SEQ_KEY, {"inbox_started": True})
+            self._seen.clear()
+            self._sync_seq = 0
+            self._inbox_started = True
+        self._storage.delete(_NEW_MEMBER_KEY)
+
+    def _start_first_sync(self) -> None:
+        if self._first_sync_task is None or self._first_sync_task.done():
+            self._first_sync_task = self._spawn_bg(
+                self._catch_up_new_inbox(), "cws-first-inbox-sync"
+            )
+
+    def _cancel_first_sync(self) -> None:
+        if self._first_sync_task is not None:
+            self._first_sync_task.cancel()
+            self._first_sync_task = None
+
+    async def _catch_up_new_inbox(self) -> None:
+        delay = 1.0
+        while self._running and self._ws.is_open():
+            try:
+                async with self._sync_lock:
+                    await self._sync_missed_unlocked(initial=True)
+                return
+            except Exception as exc:
+                self._log.warn("initial inbox catch-up failed:", exc)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 30.0)
 
     def _spawn_bg(self, coro, name: str) -> None:
         task = asyncio.create_task(coro, name=name)
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
+        return task
 
     async def stop(self) -> None:
+        was_running = self._running
         self._running = False
-        self._storage.write_json(_DEDUP_KEY, list(self._seen.keys()))
+        self._cancel_first_sync()
         if self._metrics_task:
             self._metrics_task.cancel()
             self._metrics_task = None
@@ -220,6 +295,8 @@ class CwsBridge:
         await self._http.aclose()
         await self._tokens.aclose()
         self._loop = None
+        if was_running:
+            self._storage.write_json(_DEDUP_KEY, list(self._seen.keys()))
 
     async def _resolve_identity(self) -> None:
         """Fill member_id from /me when unset; pull authoritative owner."""
@@ -380,7 +457,10 @@ class CwsBridge:
         # Refresh control-plane state before replaying missed user messages.
         await self._sync_owner_from_core(notify=True)
         await self._sync_policy_from_core()
-        await self._sync_missed()
+        if self._inbox_started and self._sync_seq == 0:
+            self._start_first_sync()
+        else:
+            await self._sync_missed()
 
     async def _notify_config_event(self, event: str, data: dict) -> None:
         if not self._on_config_event:
@@ -1291,7 +1371,10 @@ class CwsBridge:
                 self._log.warn("mark_read failed:", exc)
         if inbox_seq > self._sync_seq:
             self._sync_seq = inbox_seq
-            self._storage.write_json(_SYNC_SEQ_KEY, {"seq": inbox_seq})
+            state = {"seq": inbox_seq}
+            if self._inbox_started:
+                state["inbox_started"] = True
+            self._storage.write_json(_SYNC_SEQ_KEY, state)
             try:
                 await self._sync_ack(inbox_seq)
             except CwsApiError as exc:
@@ -1345,13 +1428,16 @@ class CwsBridge:
         async with self._sync_lock:
             await self._sync_missed_unlocked()
 
-    async def _sync_missed_unlocked(self) -> None:
+    async def _sync_missed_unlocked(self, *, initial: bool = False) -> None:
         """Replay events missed while offline (at-least-once, ordered by seq)."""
         cursor = self._sync_seq
+        batch_size = 0
         while True:
             try:
                 res = await self.comm.sync(cursor, self._cfg.device_id)
             except CwsApiError as exc:
+                if initial:
+                    raise
                 self._log.warn("/sync failed:", exc)
                 return
             events = res.get("events") or []
@@ -1364,9 +1450,19 @@ class CwsBridge:
             if not res.get("has_more"):
                 return
             try:
-                cursor = int(res.get("next_cursor") or 0)
+                next_cursor = int(res.get("next_cursor") or 0)
             except (TypeError, ValueError):
+                if initial:
+                    raise
                 return
+            if initial:
+                if next_cursor <= cursor:
+                    raise ValueError("initial sync did not advance")
+                batch_size += len(events)
+                if batch_size >= 2000:
+                    await asyncio.sleep(0)
+                    batch_size = 0
+            cursor = next_cursor
             if cursor <= 0:
                 return
 
@@ -1543,9 +1639,12 @@ class CwsBridge:
         # zylos parity: persist dedup across restarts so the /sync window
         # boundary can't double-deliver after a crash.
         self._marks_since_persist += 1
-        if self._marks_since_persist >= _DEDUP_PERSIST_EVERY:
-            self._marks_since_persist = 0
+        if (
+            self._inbox_started and self._sync_seq == 0
+            or self._marks_since_persist >= _DEDUP_PERSIST_EVERY
+        ):
             self._storage.write_json(_DEDUP_KEY, list(self._seen.keys()))
+            self._marks_since_persist = 0
 
     def _remember_own(self, client_msg_id: str) -> None:
         self._own_client_msg_ids[client_msg_id] = None
