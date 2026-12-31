@@ -72,6 +72,19 @@ async def test_startup_with_resolved_owner_state(tmp_path, existing):
 
 
 @pytest.mark.asyncio
+async def test_owner_lookup_requires_member_id(tmp_path):
+    bridge = startup_bridge(tmp_path, AsyncMock())
+    bridge._cfg.member_id = ""
+    bridge.core.me.return_value = {"org_id": "org-1"}
+    try:
+        with pytest.raises(ValueError):
+            await bridge.start()
+        bridge._ws.start.assert_not_called()
+    finally:
+        await bridge.stop()
+
+
+@pytest.mark.asyncio
 async def test_owner_lookup_preserves_marked_inbox_on_retry(tmp_path):
     storage = FileStorage(tmp_path)
     storage.write_json("new-member.json", {"member_id": "me-1", "org_id": "org-1"})
@@ -92,10 +105,14 @@ async def test_owner_lookup_preserves_marked_inbox_on_retry(tmp_path):
     bridge._policy.dm_policy = "owner"
     bridge._ws.is_open = lambda: True
     bridge.comm.messages = {
-        "conv-1:1": detail(1, seq=1, sender="owner-1"),
+        "conv-1:1": detail(1, seq=1, sender="member-2"),
+        "conv-1:2": detail(2, seq=2, sender="owner-1"),
     }
     bridge.comm.sync = AsyncMock(return_value={
-        "events": [{"seq": 1, "message_id": 1, "conversation_id": "conv-1"}],
+        "events": [
+            {"seq": 1, "message_id": 1, "conversation_id": "conv-1"},
+            {"seq": 2, "message_id": 2, "conversation_id": "conv-1"},
+        ],
         "has_more": False,
     })
     try:
@@ -103,7 +120,10 @@ async def test_owner_lookup_preserves_marked_inbox_on_retry(tmp_path):
         bridge._ws.start.assert_called_once()
         assert bridge.owner_member_id == "owner-1"
         await bridge._first_sync_task
-        await bridge._handle_frame(msg_frame(msg_id=1, seq=1, sender="owner-1"))
+        await bridge._handle_frame(msg_frame(msg_id=2, seq=2, sender="owner-1"))
         deliver.assert_awaited_once()
+        message = deliver.await_args.args[0]
+        assert message.message_id == "2"
+        assert message.sender_id == "owner-1"
     finally:
         await bridge.stop()
