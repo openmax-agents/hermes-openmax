@@ -30,6 +30,7 @@ class FakeBff:
         self.reads = []
         self.sends = []
         self.intercept = None
+        self.conversation = {"type": "GROUP", "parent_conversation_id": "group"}
         self.config = CwsConfig("https://fake.invalid", "wss://fake.invalid", "test-key")
 
     async def handle(self, request):
@@ -40,7 +41,7 @@ class FakeBff:
             if self.intercept:
                 await self.intercept(path)
             if path == DETAIL:
-                data = {"type": "group", "parent_conversation_id": "group"}
+                data = self.conversation
             elif path == ROSTER:
                 data = [
                     {"display_name": name, "member_id": member}
@@ -100,6 +101,22 @@ async def test_parent_roster_and_name_boundaries(fixture):
         assert fake.sends[-1].get("mentions") == (mention(member) if member else None), text
     assert fake.reads == [DETAIL, ROSTER]
     assert fake.sends[-1]["content"]["body"]["text"] == "@Alice Wong"
+
+
+@pytest.mark.parametrize("parent", [None, "group"], ids=["direct", "topic"])
+async def test_dm_skips_roster(fixture, parent):
+    fake, comm = fixture
+    fake.conversation = {"type": "DM"}
+    if parent:
+        fake.conversation["parent_conversation_id"] = parent
+
+    await comm.send_text("topic", "@张三")
+    assert fake.reads == [DETAIL]
+    assert len(fake.sends) == 1
+    await comm.send_text("topic", "@张三")
+    assert fake.reads == [DETAIL]
+    assert [body["content"]["body"]["text"] for body in fake.sends] == ["@张三", "@张三"]
+    assert all("mentions" not in body for body in fake.sends)
 
 
 @pytest.mark.parametrize("path", [DETAIL, ROSTER])

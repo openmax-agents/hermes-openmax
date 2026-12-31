@@ -62,8 +62,10 @@ class OutboundMentions:
         request_id = self._request_id
         if conversation_id not in self._parents:
             detail = await self._comm.get_conversation(conversation_id)
-            self._parents[conversation_id] = detail.get("parent_conversation_id") or (
-                None if detail.get("type") == "dm" else conversation_id
+            self._parents[conversation_id] = (
+                None
+                if (detail.get("type") or "").lower() == "dm"
+                else detail.get("parent_conversation_id") or conversation_id
             )
         parent = self._parents[conversation_id]
         if parent is None:
